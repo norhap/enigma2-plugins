@@ -1014,7 +1014,7 @@ class EPGSearch(EPGSelection):
 			# Search EPG, default to empty list
 			epgcache = eEPGCache.getInstance()  # XXX: the EPGList also keeps an instance of the cache but we better make sure that we get what we want :-)
 			epgmatches = []
-			if IptvBouquetChannelListList == None:
+			if IptvBouquetChannelListList is None and (config.plugins.epgsearch.include_iptv.value or config.plugins.epgsearch.bouquet.value):
 				BouquetChannelListList, IptvBouquetChannelListList = self.getBouquetChannelList()
 			if config.plugins.epgsearch.include_iptv.value and IptvBouquetChannelListList:
 				_searchString = searchString
@@ -1077,27 +1077,20 @@ class EPGSearch(EPGSelection):
 			BouquetChannelListList, IptvBouquetChannelListList = self.getBouquetChannelList()
 		result = []
 		if BouquetChannelListList != None and epglist:
-			if config.plugins.epgsearch.favorit_name.value:
-				for e in epglist:
-					if ":http" in e[0]:
-						result.append(e)
-						continue
-					for x in BouquetChannelListList:
-						y = ':'.join(GetWithAlternative(x).split(':')[:11])
-						if y == e[0]:
-							new_e = (x, e[1], e[2], e[3], e[4])
-							result.append(new_e)
-							break
-			else:
-				for e in epglist:
-					if ":http" in e[0]:
-						result.append(e)
-						continue
-					for x in BouquetChannelListList:
-						y = ':'.join(GetWithAlternative(x).split(':')[:11])
-						if y == e[0]:
-							result.append(e)
-							break
+			# [norhap] do not block the interface
+			channels = {}
+			for service in BouquetChannelListList:
+				key = ':'.join(GetWithAlternative(service).split(':')[:11])
+				channels.setdefault(key, service)
+			favoriteName = config.plugins.epgsearch.favorit_name.value
+			for event in epglist:
+				if ":http" in event[0]:
+					result.append(event)
+				elif event[0] in channels:
+					if favoriteName:
+						result.append((channels[event[0]], event[1], event[2], event[3], event[4]))
+					else:
+						result.append(event)
 		return result
 
 	def getBouquetChannelList(self):
