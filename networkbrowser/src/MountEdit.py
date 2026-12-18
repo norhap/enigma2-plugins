@@ -11,8 +11,11 @@ from Components.config import config, ConfigIP, NoSave, ConfigText, ConfigEnable
 from Components.ConfigList import ConfigListScreen
 from Components.Pixmap import Pixmap
 from Components.ActionMap import ActionMap, NumberActionMap
-from enigma import ePoint
-from .AutoMount import iAutoMount, AutoMount
+from enigma import ePoint, eTimer
+from Components.Console import Console
+from Components.Harddisk import harddiskmanager
+from .AutoMount import iAutoMount, AutoMount, mountedFilesystemDetails
+import os
 from re import sub as re_sub
 
 from boxbranding import getImageDistro
@@ -168,7 +171,7 @@ class AutoMountEdit(Screen, ConfigListScreen):
 		else:
 			defaultOptions = "rw,utf8,vers=2.0"
 		if self.mountinfo['sharename'] and 'sharename' in self.mountinfo:
-			sharename = re_sub("\W", "", self.mountinfo['sharename'])
+			sharename = re_sub(r"\W", "", self.mountinfo['sharename'])
 			self.old_sharename = sharename
 		else:
 			sharename = ""
@@ -321,7 +324,7 @@ class AutoMountEdit(Screen, ConfigListScreen):
 			if current[1].help_window.instance is not None:
 				current[1].help_window.instance.hide()
 
-		sharename = re_sub("\W", "", self.sharenameConfigEntry.value)
+		sharename = re_sub(r"\W", "", self.sharenameConfigEntry.value)
 		if self.sharedirConfigEntry.value.startswith("/"):
 			sharedir = self.sharedirConfigEntry.value[1:]
 		else:
@@ -342,41 +345,114 @@ class AutoMountEdit(Screen, ConfigListScreen):
 
 	def updateConfig(self, ret=False):
 		if (ret == True):
-			sharedir = None
-			if self.old_sharename != self.sharenameConfigEntry.value:
-				xml_sharename = self.old_sharename
-			else:
-				xml_sharename = self.sharenameConfigEntry.value
-
-			if self.sharedirConfigEntry.value.startswith("/"):
-				sharedir = self.sharedirConfigEntry.value[1:]
-			else:
-				sharedir = self.sharedirConfigEntry.value
-			iAutoMount.setMountsAttribute(xml_sharename, "mountusing", self.mountusingConfigEntry.value)
-			iAutoMount.setMountsAttribute(xml_sharename, "sharename", self.sharenameConfigEntry.value)
-			iAutoMount.setMountsAttribute(xml_sharename, "active", self.activeConfigEntry.value)
-			iAutoMount.setMountsAttribute(xml_sharename, "ip", self.ipConfigEntry.getText())
-			iAutoMount.setMountsAttribute(xml_sharename, "sharedir", sharedir)
-			iAutoMount.setMountsAttribute(xml_sharename, "mounttype", self.mounttypeConfigEntry.value)
-			iAutoMount.setMountsAttribute(xml_sharename, "options", self.optionsConfigEntry.value)
-			iAutoMount.setMountsAttribute(xml_sharename, "username", self.usernameConfigEntry.value)
-			iAutoMount.setMountsAttribute(xml_sharename, "password", self.passwordConfigEntry.value)
-			iAutoMount.setMountsAttribute(xml_sharename, "hdd_replacement", self.hdd_replacementConfigEntry.value)
-
-			self.updateConfigRef = None
+			self.updateError = None
 			self.updateConfigRef = self.session.openWithCallback(self.updateConfigfinishedCB, MessageBox, _("Please wait while updating your network mount..."), type=MessageBox.TYPE_INFO, enable_input=False)
-			iAutoMount.writeMountsConfig()
-			iAutoMount.getAutoMountPoints(self.updateConfigDataAvail, True)
+			old = iAutoMount.automounts[self.old_sharename]
+			if old["mountusing"] == "fstab" and self.mountusingConfigEntry.value == "autofs":
+				self.prepareFstabToAutofs(old)
+			else:
+				self.updateConfigApply()
 		else:
 			self.close()
 
+	def prepareFstabToAutofs(self, old):
+		if old["hdd_replacement"] in ("True", True):
+			self.updateError = _("Changing an HDD replacement from FSTAB to AUTOFS is not supported automatically.")
+			self.updateConfigRef.close(False)
+			return
+		if (old["mounttype"] != self.mounttypeConfigEntry.value
+				or old["ip"] != self.ipConfigEntry.getText()
+				or old["sharedir"].lstrip("/") != self.sharedirConfigEntry.value.lstrip("/")
+				or old["sharename"] != self.sharenameConfigEntry.value
+				or self.hdd_replacementConfigEntry.value):
+			self.updateError = _("Change the mount mode and mount details in separate steps.")
+			self.updateConfigRef.close(False)
+			return
+		path = os.path.join("/media/net", old["sharename"])
+		source = (old["ip"] + ":/" + old["sharedir"]) if old["mounttype"] == "nfs" else ("//" + old["ip"] + "/" + old["sharedir"])
+		try:
+			with open("/etc/fstab") as fstab:
+				for line in fstab:
+					fields = line.split()
+					if fields and not fields[0].startswith("#") and source in fields and (len(fields) < 2 or fields[0] != source or fields[1] != path):
+						self.updateError = _("The previous share is also used by another FSTAB entry; the configuration was not changed.")
+						self.updateConfigRef.close(False)
+						return
+			mounted = mountedFilesystemDetails().get(path)
+		except OSError as err:
+			print("[NetworkBrowser] Unable to check the previous mount: %s" % err)
+			self.updateError = _("Unable to check the previous mount; the configuration was not changed.")
+			self.updateConfigRef.close(False)
+			return
+		if mounted is None:
+			harddiskmanager.removeMountedPartition(path)
+			self.updateConfigApply()
+			return
+		if mounted[0] != source or mounted[1] not in ("nfs", "nfs4", "cifs", "smb3"):
+			self.updateError = _("The previous mount point is occupied by a different filesystem; the configuration was not changed.")
+			self.updateConfigRef.close(False)
+			return
+		self.previousMountPath = path
+		self.transitionPending = True
+		self.transitionConsole = Console()
+		self.transitionTimer = eTimer()
+		self.transitionTimer.callback.append(self.fstabTransitionTimeout)
+		self.transitionTimer.startLongTimer(30)
+		self.transitionConsole.ePopen(("umount", "umount", path), self.fstabTransitionFinished)
+
+	def fstabTransitionTimeout(self):
+		if self.transitionPending:
+			self.transitionPending = False
+			self.transitionConsole.killAll()
+			self.updateError = _("The previous mount did not unmount in time. Check its state before retrying.")
+			self.updateConfigRef.close(False)
+
+	def fstabTransitionFinished(self, output, retval, extra_args):
+		if not self.transitionPending:
+			return
+		self.transitionPending = False
+		self.transitionTimer.stop()
+		try:
+			stillMounted = self.previousMountPath in mountedFilesystemDetails()
+		except OSError as err:
+			print("[NetworkBrowser] Unable to verify the previous mount: %s" % err)
+			self.updateError = _("Unable to check the previous mount; the configuration was not changed.")
+			self.updateConfigRef.close(False)
+			return
+		if retval or stillMounted:
+			print("[NetworkBrowser] Unable to unmount previous mount %s (status %s)" % (self.previousMountPath, retval))
+			self.updateError = _("The previous mount could not be unmounted. It may be in use; the configuration was not changed.")
+			self.updateConfigRef.close(False)
+			return
+		harddiskmanager.removeMountedPartition(self.previousMountPath)
+		self.updateConfigApply()
+
+	def updateConfigApply(self):
+		xml_sharename = self.old_sharename if self.old_sharename != self.sharenameConfigEntry.value else self.sharenameConfigEntry.value
+		sharedir = self.sharedirConfigEntry.value
+		if sharedir.startswith("/"):
+			sharedir = sharedir[1:]
+		iAutoMount.setMountsAttribute(xml_sharename, "mountusing", self.mountusingConfigEntry.value)
+		iAutoMount.setMountsAttribute(xml_sharename, "sharename", self.sharenameConfigEntry.value)
+		iAutoMount.setMountsAttribute(xml_sharename, "active", self.activeConfigEntry.value)
+		iAutoMount.setMountsAttribute(xml_sharename, "ip", self.ipConfigEntry.getText())
+		iAutoMount.setMountsAttribute(xml_sharename, "sharedir", sharedir)
+		iAutoMount.setMountsAttribute(xml_sharename, "mounttype", self.mounttypeConfigEntry.value)
+		iAutoMount.setMountsAttribute(xml_sharename, "options", self.optionsConfigEntry.value)
+		iAutoMount.setMountsAttribute(xml_sharename, "username", self.usernameConfigEntry.value)
+		iAutoMount.setMountsAttribute(xml_sharename, "password", self.passwordConfigEntry.value)
+		iAutoMount.setMountsAttribute(xml_sharename, "hdd_replacement", self.hdd_replacementConfigEntry.value)
+		iAutoMount.writeMountsConfig()
+		iAutoMount.getAutoMountPoints(self.updateConfigDataAvail, True, self.sharenameConfigEntry.value)
+
 	def updateConfigDataAvail(self, data):
-		if data is True:
-			self.updateConfigRef.close(True)
+		self.updateConfigRef.close(data)
 
 	def updateConfigfinishedCB(self, data):
 		if data is True:
 			self.session.openWithCallback(self.Updatefinished, MessageBox, _("Your network mount has been updated."), type=MessageBox.TYPE_INFO, timeout=10)
+		elif data is False:
+			self.session.open(MessageBox, self.updateError or _("The network mount could not be updated."), type=MessageBox.TYPE_ERROR)
 
 	def Updatefinished(self, data):
 		if data is not None:
@@ -390,7 +466,7 @@ class AutoMountEdit(Screen, ConfigListScreen):
 			data['mountusing'] = self.mountusingConfigEntry.value
 			data['active'] = self.activeConfigEntry.value
 			data['ip'] = self.ipConfigEntry.getText()
-			data['sharename'] = re_sub("\W", "", self.sharenameConfigEntry.value)
+			data['sharename'] = re_sub(r"\W", "", self.sharenameConfigEntry.value)
 			# "\W" matches everything that is "not numbers, letters, or underscores",where the alphabet defaults to ASCII.
 			if self.sharedirConfigEntry.value.startswith("/"):
 				data['sharedir'] = self.sharedirConfigEntry.value[1:]
@@ -405,17 +481,18 @@ class AutoMountEdit(Screen, ConfigListScreen):
 			self.applyConfigRef = self.session.openWithCallback(self.applyConfigfinishedCB, MessageBox, _("Please wait for activation of your network mount..."), type=MessageBox.TYPE_INFO, enable_input=False)
 			iAutoMount.automounts[self.sharenameConfigEntry.value] = data
 			iAutoMount.writeMountsConfig()
-			iAutoMount.getAutoMountPoints(self.applyConfigDataAvail, True)
+			iAutoMount.getAutoMountPoints(self.applyConfigDataAvail, True, data['sharename'])
 		else:
 			self.close()
 
 	def applyConfigDataAvail(self, data):
-		if data is True:
-			self.applyConfigRef.close(True)
+		self.applyConfigRef.close(data)
 
 	def applyConfigfinishedCB(self, data):
 		if data is True:
 			self.session.openWithCallback(self.applyfinished, MessageBox, _("Your network mount has been activated."), type=MessageBox.TYPE_INFO, timeout=10)
+		elif data is False:
+			self.session.open(MessageBox, _("The network mount could not be activated."), type=MessageBox.TYPE_ERROR)
 
 	def applyfinished(self, data):
 		if data is not None:

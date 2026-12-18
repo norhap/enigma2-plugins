@@ -5,11 +5,14 @@ from Screens.Screen import Screen
 from Screens.MessageBox import MessageBox
 from Components.Sources.StaticText import StaticText
 from Components.ActionMap import ActionMap
+from Components.Console import Console
 from Components.Network import iNetwork
 from Components.Sources.List import List
 from Tools.LoadPixmap import LoadPixmap
 from Tools.Directories import resolveFilename, SCOPE_PLUGINS, SCOPE_SKINS, SCOPE_GUISKIN, fileExists
-from .AutoMount import iAutoMount, AutoMount
+from enigma import eTimer
+import os
+from .AutoMount import iAutoMount, AutoMount, mountedFilesystems
 from .MountEdit import AutoMountEdit
 
 
@@ -61,7 +64,7 @@ class AutoMountView(Screen):
 			"red": self.exit,
 			"yellow": self.delete,
 		})
-		self["legend1"] = StaticText(_("Mounted/\nUnmounted"))
+		self["legend1"] = StaticText(_("Mounted or\naccessible"))
 		self["legend2"] = StaticText(_("Mount informations"))
 		self["legend3"] = StaticText(_("Active/\nInactive"))
 		self["introduction"] = StaticText(_("Press OK to edit the settings."))
@@ -70,8 +73,19 @@ class AutoMountView(Screen):
 
 		self.onChangedEntry = []
 		self.list = []
+		self.autofsStatus = {}
+		self.autofsPending = []
+		self.autofsCheckId = 0
+		self.autofsConsole = None
 		self["config"] = List(self.list)
 		self.showMountsList()
+		self.mountStateTimer = eTimer()
+		self.mountStateTimer.callback.append(self.refreshMountStates)
+		self.autofsTimer = eTimer()
+		self.autofsTimer.callback.append(self.autofsCheckTimeout)
+		self.onShow.append(self.startMountChecks)
+		self.onHide.append(self.stopMountChecks)
+		self.onClose.append(self.stopMountChecks)
 
 	def createSummary(self):
 		from Screens.PluginBrowser import PluginBrowserSummary
@@ -102,22 +116,133 @@ class AutoMountView(Screen):
 			self.list.append(self.buildMountViewItem(mountentry))
 		self["config"].setList(self.list)
 		self["config"].list.sort(key=lambda x: (x[6], x[1]))
-		self["config"].onSelectionChanged.append(self.selectionChanged)
+		if self.selectionChanged not in self["config"].onSelectionChanged:
+			self["config"].onSelectionChanged.append(self.selectionChanged)
+
+	def startMountChecks(self):
+		self.mounts = iAutoMount.getMountsList()
+		self.autofsStatus = {}
+		self.autofsPending = []
+		self["introduction"].setText(_("AUTOFS: last access check. OK: edit."))
+		for name, entry in self.mounts.items():
+			if entry["mountusing"] == "autofs":
+				self.autofsStatus[name] = None if entry["active"] in ("True", True) else False
+				if entry["active"] in ("True", True):
+					self.autofsPending.append(name)
+		self.updateMountList()
+		self.refreshMountStates()
+		self.checkNextAutofs()
+
+	def stopMountChecks(self):
+		self.mountStateTimer.stop()
+		self.autofsTimer.stop()
+		self.autofsPending = []
+		self.autofsCheckId += 1
+		if self.autofsConsole:
+			self.autofsConsole.killAll()
+			self.autofsConsole = None
+
+	def checkNextAutofs(self):
+		if not self.autofsPending:
+			return
+		name = self.autofsPending.pop(0)
+		if name in ("", ".", "..") or os.path.basename(name) != name:
+			print("[NetworkBrowser] Invalid AUTOFS share name: %r" % name)
+			self["introduction"].setText(_("An AUTOFS mount could not be checked."))
+			self.checkNextAutofs()
+			return
+		self.autofsCheckId += 1
+		checkId = self.autofsCheckId
+		self.autofsConsole = Console()
+		self.autofsTimer.startLongTimer(10)
+		path = os.path.join("/media/autofs", name)
+		self.autofsConsole.ePopen(("/bin/sh", "sh", "-c", 'cd "$1"', "autofs-check", path), self.autofsCheckFinished, (name, checkId))
+
+	def autofsCheckFinished(self, output, retval, extra_args):
+		name, checkId = extra_args
+		if checkId != self.autofsCheckId:
+			return
+		self.autofsCheckId += 1
+		self.autofsTimer.stop()
+		self.autofsConsole = None
+		if retval:
+			print("[NetworkBrowser] AUTOFS access check failed for %s (status %s)" % (name, retval))
+			self.autofsStatus[name] = False
+		else:
+			try:
+				mounted = mountedFilesystems().get(os.path.join("/media/autofs", name))
+				if mounted in ("nfs", "nfs4", "cifs", "smb3"):
+					self.autofsStatus[name] = True
+				else:
+					print("[NetworkBrowser] AUTOFS access for %s did not produce a network mount" % name)
+					self["introduction"].setText(_("An AUTOFS mount could not be checked."))
+			except OSError as err:
+				print("[NetworkBrowser] Unable to verify AUTOFS access: %s" % err)
+				self["introduction"].setText(_("An AUTOFS mount could not be checked."))
+		self.updateMountList()
+		self.checkNextAutofs()
+
+	def autofsCheckTimeout(self):
+		self.autofsCheckId += 1
+		print("[NetworkBrowser] AUTOFS access check timed out")
+		self["introduction"].setText(_("An AUTOFS mount could not be checked."))
+		if self.autofsConsole:
+			self.autofsConsole.killAll()
+			self.autofsConsole = None
+		self.updateMountList()
+		self.checkNextAutofs()
+
+	def refreshMountStates(self):
+		try:
+			mounted = mountedFilesystems()
+		except OSError as err:
+			print("[NetworkBrowser] Unable to read mounted filesystems: %s" % err)
+			self.session.open(MessageBox, _("Unable to check network mount status."), type=MessageBox.TYPE_ERROR)
+			return
+		changed = False
+		for name, entry in self.mounts.items():
+			if entry["mountusing"] == "autofs":
+				continue
+			if entry["hdd_replacement"] in ("True", True):
+				path = "/media/hdd"
+			else:
+				path = "/media/net/" + name
+			isMounted = mounted.get(path) in ("nfs", "nfs4", "cifs", "smb3")
+			if entry["isMounted"] != isMounted:
+				entry["isMounted"] = isMounted
+				changed = True
+		if changed:
+			self.updateMountList()
+		self.mountStateTimer.startLongTimer(2)
+
+	def updateMountList(self):
+		current = self["config"].getCurrent()
+		currentName = current[1] if current else None
+		self.list = [self.buildMountViewItem(entry) for entry in self.mounts.values()]
+		self.list.sort(key=lambda item: (item[6], item[1]))
+		self["config"].updateList(self.list)
+		for index, item in enumerate(self.list):
+			if item[1] == currentName:
+				self["config"].index = index
+				break
 
 	def buildMountViewItem(self, entry):
 		mode = 2
-		if entry["isMounted"] is True:
+		mounted = self.autofsStatus.get(entry["sharename"]) if entry["mountusing"] == "autofs" else entry["isMounted"]
+		if mounted is True:
 			mode = 0
 			if fileExists(resolveFilename(SCOPE_GUISKIN, "networkbrowser/ok.png")):
 				isMountedpng = LoadPixmap(cached=True, path=resolveFilename(SCOPE_GUISKIN, "networkbrowser/ok.png"))
 			else:
 				isMountedpng = LoadPixmap(cached=True, path=resolveFilename(SCOPE_PLUGINS, "SystemPlugins/NetworkBrowser/icons/ok.png"))
-		if entry["isMounted"] is False:
+		elif mounted is False:
 			mode = 1
 			if fileExists(resolveFilename(SCOPE_GUISKIN, "networkbrowser/cancel.png")):
 				isMountedpng = LoadPixmap(cached=True, path=resolveFilename(SCOPE_GUISKIN, "networkbrowser/cancel.png"))
 			else:
 				isMountedpng = LoadPixmap(cached=True, path=resolveFilename(SCOPE_PLUGINS, "SystemPlugins/NetworkBrowser/icons/cancel.png"))
+		else:
+			isMountedpng = LoadPixmap(cached=True, path=resolveFilename(SCOPE_PLUGINS, "SystemPlugins/NetworkBrowser/icons/update.png"))
 		sharename = entry["sharename"]
 		IPdescription = _("IP:") + " " + str(entry["ip"])
 		DIRdescription = _("Dir:") + " " + str(entry["sharedir"])
@@ -181,20 +306,16 @@ class AutoMountView(Screen):
 
 	def deleteDataAvail(self, data):
 		print('!!!!!!remove mount test2', data)
-		if data:
-			print('applyConfigRef', self.applyConfigRef)
-			print('applyConfigRef', self.applyConfigRef.execing)
-			print('applyConfigRef', self.applyConfigRef.shown)
-			if self.applyConfigRef.execing:
-				print('self.applyConfigRef is exeing, close messgae')
-				self.applyConfigRef.close(True)
-				print('applyConfigRef', self.applyConfigRef.shown)
+		if self.applyConfigRef.execing:
+			self.applyConfigRef.close(data)
 
 	def applyConfigfinishedCB(self, data):
 		print('!!!!!!remove mount test3', data)
 		if data:
 			print('!!!!!! show removed popup')
 			self.session.openWithCallback(self.ConfigfinishedCB, MessageBox, _("Your network mount has been removed."), type=MessageBox.TYPE_INFO, timeout=10)
+		elif data is False:
+			self.session.open(MessageBox, _("A network mount could not be restored."), type=MessageBox.TYPE_ERROR)
 
 	def ConfigfinishedCB(self, data):
 		print('!!!!!!remove mount test4', data)

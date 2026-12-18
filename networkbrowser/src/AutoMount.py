@@ -2,14 +2,32 @@
 # for localized messages
 from .__init__ import _
 import os
+import re
+from shlex import quote
+from tempfile import mkstemp
 
 from enigma import eTimer
 from Components.Console import Console
 from Components.Harddisk import harddiskmanager  # global harddiskmanager
 from xml.etree.cElementTree import parse as cet_parse
-from shutil import rmtree
 
 XML_FSTAB = "/etc/enigma2/automounts.xml"
+
+
+def mountedFilesystemDetails():
+	result = {}
+	with open('/proc/mounts') as mounts:
+		for line in mounts:
+			fields = line.split()
+			if len(fields) >= 3:
+				path = re.sub(r'\\([0-7]{3})', lambda match: chr(int(match.group(1), 8)), fields[1])
+				source = re.sub(r'\\([0-7]{3})', lambda match: chr(int(match.group(1), 8)), fields[0])
+				result[path] = (source, fields[2])
+	return result
+
+
+def mountedFilesystems():
+	return {path: details[1] for path, details in mountedFilesystemDetails().items()}
 
 
 def rm_rf(d):  # only for removing the ipkg stuff from /media/hdd subdirs
@@ -33,6 +51,10 @@ class AutoMount():
 		self.MountConsole = Console()
 		self.removeConsole = Console()
 		self.activeMountsCounter = 0
+		self.checkList = []
+		self.mountFailures = False
+		self.restartTarget = None
+		self.credentialsFiles = {}
 		# Initialize Timer
 		self.callback = None
 		self.timer = eTimer()
@@ -40,12 +62,16 @@ class AutoMount():
 
 		self.getAutoMountPoints()
 
-	def getAutoMountPoints(self, callback=None, restart=False):
+	def getAutoMountPoints(self, callback=None, restart=False, restartTarget=None):
 		# Initialize mounts to empty list
 		automounts = []
 		self.automounts = {}
 		self.activeMountsCounter = 0
+		self.mountFailures = False
+		self.restartTarget = restartTarget
 		if not os.path.exists(XML_FSTAB):
+			if callback is not None:
+				callback(restartTarget is None)
 			return
 		file = open(XML_FSTAB, 'r')
 		tree = cet_parse(file).getroot()
@@ -220,13 +246,83 @@ class AutoMount():
 					except Exception as e:
 						print("[MountManager] Error reading Mounts:", e)
 
-		self.checkList = list(self.automounts.keys())
+		try:
+			mounted = mountedFilesystems()
+		except OSError as err:
+			print("[NetworkBrowser] Unable to read mounted filesystems: %s" % err)
+			if callback is not None:
+				callback(False)
+			return
+		for data in self.automounts.values():
+			if data['mountusing'] == 'autofs':
+				path = os.path.join('/media/autofs', data['sharename'])
+			elif data['hdd_replacement'] in ('True', True):
+				path = '/media/hdd'
+			else:
+				path = os.path.join('/media/net', data['sharename'])
+			data['isMounted'] = mounted.get(path) in ('nfs', 'nfs4', 'cifs', 'smb3')
+		if restartTarget is not None and restartTarget not in self.automounts:
+			print("[NetworkBrowser] Configured mount was not found: %s" % restartTarget)
+			if callback is not None:
+				callback(False)
+			return
+		self.checkList = [restartTarget] if restartTarget is not None else list(self.automounts.keys())
 		if not self.checkList:
 			# print "[NetworkBrowser] self.automounts without mounts",self.automounts
 			if callback is not None:
 				callback(True)
 		else:
 			self.CheckMountPoint(self.checkList.pop(), callback, restart)
+
+	def recoverMissingEnigmaMounts(self, callback):
+		if self.checkList or (self.MountConsole and self.MountConsole.appContainers) or self.timer.isActive():
+			print("[NetworkBrowser] Mount manager is busy")
+			callback(False)
+			return
+		try:
+			mounted = mountedFilesystems()
+		except OSError as err:
+			print("[NetworkBrowser] Unable to read mounted filesystems: %s" % err)
+			callback(False)
+			return
+		self.mountFailures = False
+		self.restartTarget = None
+		self.checkList = []
+		for name, data in self.automounts.items():
+			if data['active'] not in ('True', True):
+				continue
+			if data['mountusing'] == 'autofs':
+				path = os.path.join('/media/autofs', data['sharename'])
+				data['isMounted'] = path in mounted
+				if mounted.get('/media/autofs') == 'autofs':
+					harddiskmanager.addMountedPartition(path, data['sharename'])
+					if data['hdd_replacement'] in ('True', True):
+						try:
+							if not os.path.lexists('/media/hdd'):
+								os.symlink(path, '/media/hdd')
+							elif not os.path.islink('/media/hdd') or os.readlink('/media/hdd') != path:
+								print("[NetworkBrowser] /media/hdd is already in use")
+								self.mountFailures = True
+						except OSError as err:
+							print("[NetworkBrowser] Unable to prepare /media/hdd: %s" % err)
+							self.mountFailures = True
+				else:
+					self.mountFailures = True
+				continue
+			path = '/media/hdd' if data['hdd_replacement'] in ('True', True) else os.path.join('/media/net', data['sharename'])
+			filesystem = mounted.get(path)
+			data['isMounted'] = filesystem in ('nfs', 'nfs4', 'cifs', 'smb3')
+			if data['isMounted']:
+				harddiskmanager.addMountedPartition(path, data['sharename'])
+			elif filesystem:
+				print("[NetworkBrowser] Mount point is occupied by another filesystem: %s" % path)
+				self.mountFailures = True
+			elif data['mountusing'] in ('enigma2', 'old_enigma2'):
+				self.checkList.append(name)
+		if self.checkList:
+			self.CheckMountPoint(self.checkList.pop(), callback, False)
+		else:
+			callback(not self.mountFailures)
 
 	def sanitizeOptions(self, origOptions, cifs=False, fstab=False, autofs=False):
 		options = origOptions.strip()
@@ -278,68 +374,137 @@ class AutoMount():
 
 	def CheckMountPoint(self, item, callback, restart):
 		data = self.automounts[item]
+		restartThis = restart and (self.restartTarget is None or item == self.restartTarget)
 		if not self.MountConsole:
 			self.MountConsole = Console()
 
-		def enc(val):
-			return val
-
 		command = []
 		mountcommand = None
-		unmountcommand = []
 		if data['mountusing'] == 'autofs':
 			path = os.path.join('/media/autofs', data['sharename'])
 		elif data['hdd_replacement'] == 'True' or data['hdd_replacement'] is True:
 			path = os.path.join('/media/hdd')
 		else:
 			path = os.path.join('/media/net', data['sharename'])
-		if data['mountusing'] == 'autofs' and restart:
-			unmountcommand.append("/etc/init.d/autofs stop")
-		if os.path.ismount(path) and 'autofs' not in path:
-			unmountcommand.append('umount -fl ' + path)
+		try:
+			mounted = mountedFilesystems().get(path)
+		except OSError as err:
+			self.MountStateError(err, callback)
+			return
+		if mounted and mounted not in ('nfs', 'nfs4', 'cifs', 'smb3', 'autofs'):
+			print("[NetworkBrowser] Mount point is occupied by another filesystem: %s" % path)
+			self.mountFailures = True
+			self.CheckMountPointFinished([data, callback, restart])
+			return
+		if mounted and data['mountusing'] != 'autofs':
+			if restartThis or data['active'] not in ('True', True):
+				self.MountConsole.ePopen(('umount', 'umount', path), self.CheckUnmountFinished, (item, callback, restart))
+			else:
+				self.CheckMountPointFinished([data, callback, restart])
+			return
 		if self.activeMountsCounter != 0:
 			if data['active'] == 'True' or data['active'] is True:
-				if data['mountusing'] == 'autofs' and restart:
-					mountcommand = "/etc/init.d/autofs start"
+				if data['mountusing'] == 'autofs' and restartThis:
+					mountcommand = "if pidof automount >/dev/null; then /etc/init.d/autofs reload; else /etc/init.d/autofs start; fi && pidof automount >/dev/null"
 				elif data['mountusing'] == 'fstab':
-					if data['mounttype'] == 'nfs':
-						tmpcmd = 'mount ' + data['ip'] + ':/' + data['sharedir']
-					elif data['mounttype'] == 'cifs':
-						tmpcmd = 'mount //' + data['ip'] + '/' + data['sharedir']
-					mountcommand = enc(tmpcmd)
+					mountcommand = 'mount ' + quote(path)
 				elif data['mountusing'] == 'enigma2' or data['mountusing'] == 'old_enigma2':
-					tmpsharedir = data['sharedir'].replace(" ", "\\ ")
-					if tmpsharedir[-1:] == "$":
-						tmpdir = tmpsharedir.replace("$", "\\$")
-						tmpsharedir = tmpdir
 					if data['mounttype'] == 'nfs':
-						if not os.path.ismount(path):
-							tmpcmd = 'mount -t nfs -o ' + self.sanitizeOptions(data['options']) + ' ' + data['ip'] + ':/' + tmpsharedir + ' ' + path
-							mountcommand = enc(tmpcmd)
+						if not mounted:
+							tmpcmd = 'mount -t nfs -o ' + quote(self.sanitizeOptions(data['options'])) + ' ' + quote(data['ip'] + ':/' + data['sharedir']) + ' ' + quote(path)
+							mountcommand = tmpcmd
 					elif data['mounttype'] == 'cifs':
-						if not os.path.ismount(path):
-							tmpusername = data['username'].replace(" ", "\\ ")
-							tmpcmd = 'mount -t cifs -o ' + self.sanitizeOptions(data['options'], cifs=True) + ',noatime,noserverino,username=' + tmpusername + ',password=' + data['password'] + ' //' + data['ip'] + '/' + tmpsharedir + ' ' + path
-							mountcommand = enc(tmpcmd)
+						if not mounted:
+							options = self.sanitizeOptions(data['options'], cifs=True).split(',')
+							alternate = None
+							safeOptions = []
+							for option in options:
+								key, separator, value = option.partition('=')
+								key = key.strip().lower()
+								if key in ('pass2', 'password2') and separator:
+									alternate = value
+								elif key not in ('user', 'username', 'pass', 'password'):
+									safeOptions.append(option)
+							try:
+								credentials = self.writeCredentials(data, alternate)
+							except (OSError, ValueError) as err:
+								print("[NetworkBrowser] Unable to prepare CIFS credentials: %s" % err)
+								self.mountFailures = True
+								self.CheckMountPointFinished([data, callback, restart])
+								return
+							self.credentialsFiles[id(data)] = credentials
+							safeOptions += ['noatime', 'noserverino', 'credentials=' + credentials]
+							tmpcmd = 'mount -t cifs -o ' + quote(','.join(safeOptions)) + ' ' + quote('//' + data['ip'] + '/' + data['sharedir']) + ' ' + quote(path)
+							mountcommand = tmpcmd
 
-		if len(unmountcommand) > 0 or mountcommand is not None:
-			if len(unmountcommand) > 0:
-				for x in unmountcommand:
-					command.append(x)
-			if not os.path.exists(path) and data['mountusing'] != 'autofs':
-				command.append('mkdir -p ' + path)
-			if command is not None:
-				command.append('sleep 2')
-			if mountcommand is not None:
-				command.append(mountcommand)
+		if mountcommand is not None:
+			if data['mountusing'] != 'autofs' and not os.path.exists(path):
+				command.append('mkdir -p ' + quote(path))
+			command.append('sleep 2')
+			command.append(mountcommand)
 			print('command', command)
-			self.MountConsole.eBatch(command, self.CheckMountPointFinished, [data, callback, restart], debug=True)
+			self.RunMountCommands(command, [data, callback, restart])
 		else:
 			self.CheckMountPointFinished([data, callback, restart])
+
+	def RunMountCommands(self, commands, extra_args):
+		command = commands.pop(0)
+		self.MountConsole.ePopen(command, self.MountCommandFinished, (commands, extra_args))
+
+	def MountCommandFinished(self, output, retval, extra_args):
+		commands, mount_args = extra_args
+		if retval:
+			print("[NetworkBrowser] Mount operation for %s failed with status %s" % (mount_args[0]['sharename'], retval))
+			self.mountFailures = True
+			self.CheckMountPointFinished(mount_args)
+		elif commands:
+			self.RunMountCommands(commands, mount_args)
+		else:
+			self.CheckMountPointFinished(mount_args)
+
+	def writeCredentials(self, data, alternate=None):
+		username = data['username']
+		password = data['password']
+		values = (username, password) if alternate is None else (username, password, alternate)
+		if any('\n' in value or '\r' in value for value in values):
+			raise ValueError("CIFS credentials cannot contain line breaks")
+		fd, path = mkstemp(prefix='networkbrowser-', dir='/tmp')
+		try:
+			with os.fdopen(fd, 'w', encoding='utf-8') as credentials:
+				credentials.write('username=%s\npassword=%s\n' % (username, password))
+				if alternate is not None:
+					credentials.write('password2=%s\n' % alternate)
+		except OSError:
+			os.unlink(path)
+			raise
+		return path
+
+	def CheckUnmountFinished(self, output, retval, extra_args):
+		item, callback, restart = extra_args
+		data = self.automounts[item]
+		path = '/media/hdd' if data['hdd_replacement'] in ('True', True) else os.path.join('/media/net', data['sharename'])
+		try:
+			mounted = path in mountedFilesystems()
+		except OSError as err:
+			self.MountStateError(err, callback)
+			return
+		if retval or mounted:
+			print("[NetworkBrowser] Unable to unmount %s (status %s)" % (item, retval))
+			self.mountFailures = True
+			self.CheckMountPointFinished([data, callback, restart])
+		else:
+			self.CheckMountPoint(item, callback, restart)
 
 	def CheckMountPointFinished(self, extra_args):
 # 		print "[NetworkBrowser] CheckMountPointFinished"
 		(data, callback, restart) = extra_args
+		credentials = self.credentialsFiles.pop(id(data), None)
+		if credentials:
+			try:
+				os.unlink(credentials)
+			except OSError as err:
+				print("[NetworkBrowser] Unable to remove temporary CIFS credentials: %s" % err)
+				self.mountFailures = True
 		hdd_dir = '/media/hdd'
 		sharename = data['sharename']
 		sharepath = os.path.join('/media/net', sharename)
@@ -351,34 +516,43 @@ class AutoMount():
 		else:
 			path = os.path.join('/media/net', sharename)
 
-		if os.path.exists(path):
-			if data['mountusing'] == 'autofs':
+		try:
+			mounted = mountedFilesystems()
+		except OSError as err:
+			self.MountStateError(err, callback)
+			return
+		if data['mountusing'] == 'autofs':
+			if mounted.get('/media/autofs') == 'autofs':
 				if sharename in self.automounts:
-					self.automounts[sharename]['isMounted'] = True
+					self.automounts[sharename]['isMounted'] = path in mounted
 					desc = sharename
 					harddiskmanager.addMountedPartition(sharepath, desc)
 				if data['hdd_replacement'] == 'True' or data['hdd_replacement'] is True:
-					if os.path.islink(hdd_dir):
-						if os.readlink(hdd_dir) != path:
-							os.unlink(hdd_dir)
+					try:
+						if not os.path.lexists(hdd_dir):
 							os.symlink(path, hdd_dir)
-					elif not os.path.exists(hdd_dir):
-						os.symlink(path, hdd_dir)
-			elif os.path.ismount(path):
-				if sharename in self.automounts:
-					self.automounts[sharename]['isMounted'] = True
-					desc = sharename
-					harddiskmanager.addMountedPartition(path, desc)
-			else:
-				if sharename in self.automounts:
-					self.automounts[sharename]['isMounted'] = False
-				if os.path.exists(path):
-					if not os.path.ismount(path):
-						try:
-							rmtree(path)
-							harddiskmanager.removeMountedPartition(path)
-						except Exception as ex:
-							print("Failed to remove", path, "Error:", ex)
+						elif not os.path.islink(hdd_dir) or os.readlink(hdd_dir) != path:
+							print("[NetworkBrowser] /media/hdd is already in use")
+							self.mountFailures = True
+					except OSError as err:
+						print("[NetworkBrowser] Unable to prepare /media/hdd: %s" % err)
+						self.mountFailures = True
+			elif sharename in self.automounts:
+				self.automounts[sharename]['isMounted'] = False
+				if data['active'] in ('True', True):
+					self.mountFailures = True
+		elif mounted.get(path) in ('nfs', 'nfs4', 'cifs', 'smb3'):
+			if sharename in self.automounts:
+				self.automounts[sharename]['isMounted'] = True
+				desc = sharename
+				harddiskmanager.addMountedPartition(path, desc)
+		else:
+			if sharename in self.automounts:
+				self.automounts[sharename]['isMounted'] = False
+			if path not in mounted:
+				harddiskmanager.removeMountedPartition(path)
+			if data['active'] in ('True', True):
+				self.mountFailures = True
 		if self.checkList:
 			# Go to next item in list...
 			self.CheckMountPoint(self.checkList.pop(), callback, restart)
@@ -388,12 +562,19 @@ class AutoMount():
 					self.callback = callback
 					self.timer.startLongTimer(1)
 
+	def MountStateError(self, error, callback):
+		print("[NetworkBrowser] Unable to read mounted filesystems: %s" % error)
+		self.mountFailures = True
+		self.checkList = []
+		if callback is not None:
+			callback(False)
+
 	def mountTimeout(self):
 		self.timer.stop()
 		if self.MountConsole:
 			if len(self.MountConsole.appContainers) == 0:
 				if self.callback is not None:
-					self.callback(True)
+					self.callback(not self.mountFailures)
 		elif self.removeConsole:
 			if len(self.removeConsole.appContainers) == 0:
 				if self.callback is not None:
@@ -478,8 +659,8 @@ class AutoMount():
 					if mounttype == 'nfs':
 						line = sharedata['sharename'] + ' -fstype=' + mounttype + ',' + self.sanitizeOptions(sharedata['options'], autofs=True) + ' ' + sharedata['ip'] + ':/' + sharedata['sharedir'] + '\n'
 					elif sharedata['mounttype'] == 'cifs':
-						tmpusername = sharedata['username'].replace(" ", "\ ")
-						tmppassword = sharedata['password'].replace(" ", "\ ")
+						tmpusername = sharedata['username'].replace(" ", "\\ ")
+						tmppassword = sharedata['password'].replace(" ", "\\ ")
 						tmpaddress = sharedata['ip']
 						line = sharedata['sharename'] + ' -fstype=' + mounttype + ',user=' + tmpusername + ',pass=' + tmppassword + ',' + self.sanitizeOptions(sharedata['options'], cifs=True, autofs=True) + ' ://' + tmpaddress + '/' + sharedata['sharedir'] + '\n'
 					out.write(line)
@@ -512,6 +693,7 @@ class AutoMount():
 
 	def removeMount(self, mountpoint, callback=None):
 # 		print "[NetworkBrowser] removing mount: ",mountpoint
+		self.mountFailures = False
 		self.newautomounts = {}
 		for sharename, sharedata in list(self.automounts.items()):
 			sharepath = os.path.join('/media/net', sharedata['sharename'])

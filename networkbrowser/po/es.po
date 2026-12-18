@@ -29,6 +29,52 @@ msgstr ""
 msgid "Active"
 msgstr "Activo"
 
+msgid "A network mount could not be restored."
+msgstr "No se pudo restaurar un montaje de red."
+
+msgid "The network mount could not be activated."
+msgstr "No se pudo activar el montaje de red."
+
+msgid "The network mount could not be updated."
+msgstr "No se pudo actualizar el montaje de red."
+
+msgid "Unable to check network mount status."
+msgstr "No se pudo comprobar el estado de los montajes de red."
+
+msgid ""
+"Mounted or\n"
+"accessible"
+msgstr ""
+"Montado o\n"
+"accesible"
+
+msgid "AUTOFS: last access check. OK: edit."
+msgstr "AUTOFS: última comprobación. OK: editar."
+
+msgid "An AUTOFS mount could not be checked."
+msgstr "No se pudo comprobar un montaje AUTOFS."
+
+msgid "Changing an HDD replacement from FSTAB to AUTOFS is not supported automatically."
+msgstr "No se puede cambiar automáticamente de FSTAB a AUTOFS un montaje usado como disco duro."
+
+msgid "Change the mount mode and mount details in separate steps."
+msgstr "Cambia el modo de montaje y los datos del montaje en pasos separados."
+
+msgid "Unable to check the previous mount; the configuration was not changed."
+msgstr "No se pudo comprobar el montaje anterior; no se ha cambiado la configuración."
+
+msgid "The previous mount point is occupied by a different filesystem; the configuration was not changed."
+msgstr "El punto de montaje anterior está ocupado por otro sistema de archivos; no se ha cambiado la configuración."
+
+msgid "The previous share is also used by another FSTAB entry; the configuration was not changed."
+msgstr "Otra entrada de FSTAB utiliza el recurso anterior; no se ha cambiado la configuración."
+
+msgid "The previous mount did not unmount in time. Check its state before retrying."
+msgstr "El montaje anterior no se desmontó a tiempo. Comprueba su estado antes de volver a intentarlo."
+
+msgid "The previous mount could not be unmounted. It may be in use; the configuration was not changed."
+msgstr "No se pudo desmontar el montaje anterior. Puede estar en uso; no se ha cambiado la configuración."
+
 msgid ""
 "Active/\n"
 "Inactive"
